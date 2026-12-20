@@ -51,8 +51,9 @@ jobs:
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
           for attempt in 1 2 3; do
-            if yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "ndk;$NDK_VERSION" >/dev/null &&
-               [ -x "$SDK_ROOT/ndk/$NDK_VERSION/ndk-build" ]; then exit 0; fi
+            # No "yes |" here: with pipefail, yes's SIGPIPE made a good install look failed.
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "ndk;$NDK_VERSION" || true
+            if [ -x "$SDK_ROOT/ndk/$NDK_VERSION/ndk-build" ]; then echo "NDK $NDK_VERSION ready"; exit 0; fi
             rm -rf "$SDK_ROOT/ndk/$NDK_VERSION"
             sleep 10
           done
