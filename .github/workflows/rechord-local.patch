@@ -1,0 +1,241 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index a633a2f..dc0bebc 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -77,6 +77,8 @@ android {
+         // the same GitHub release, told apart by file name. See
+         // AppUpdateChecker.apkAssetUrl.
+         buildConfigField("String", "UPDATE_APK_PREFIX", "\"ReChord-\"")
++        // True only in the "local" flavor: local music only, no YouTube Music.
++        buildConfigField("boolean", "LOCAL_ONLY", "false")
+         // Set by the Preview CI to the run number so a tester can tell builds
+         // apart; empty for every other build. Not part of versionName.
+         buildConfigField("String", "BUILD_NUMBER", "\"${providers.gradleProperty("bitchord.buildNumber").orNull.orEmpty().filter { it.isDigit() }}\"")
+@@ -126,6 +128,13 @@ android {
+             dimension = "env"
+             // Matches defaultConfig — this is the package already shipped/installed.
+         }
++        // Personal local-only build: its own package so it installs next to
++        // the official ReChord instead of replacing it.
++        create("local") {
++            dimension = "env"
++            applicationId = "com.rechord.local"
++            buildConfigField("boolean", "LOCAL_ONLY", "true")
++        }
+     }
+ 
+     signingConfigs {
+diff --git a/app/src/local/res/values-es/strings.xml b/app/src/local/res/values-es/strings.xml
+new file mode 100644
+index 0000000..d7a598b
+--- /dev/null
++++ b/app/src/local/res/values-es/strings.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="app_name">ReChord Local</string>
++</resources>
+diff --git a/app/src/local/res/values/strings.xml b/app/src/local/res/values/strings.xml
+new file mode 100644
+index 0000000..d7a598b
+--- /dev/null
++++ b/app/src/local/res/values/strings.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="app_name">ReChord Local</string>
++</resources>
+diff --git a/app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt b/app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt
+index 6f66a13..33181b6 100644
+--- a/app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt
++++ b/app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt
+@@ -80,6 +80,8 @@ object AppUpdateChecker {
+ 
+     suspend fun check() = withContext(Dispatchers.IO) {
+         runCatching {
++            // The official releases are a different package; never offer them to the local build.
++            if (BuildConfig.LOCAL_ONLY) return@runCatching
+             val request = Request.Builder().url(LATEST_RELEASE_URL).build()
+             val body = Http.client.newCall(request).execute().use { response ->
+                 if (!response.isSuccessful) null else response.body?.string()
+diff --git a/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt b/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt
+index e199b6b..10abba5 100644
+--- a/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt
++++ b/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt
+@@ -992,7 +992,7 @@ object AppSettings {
+     /** How leading articles ("The", "A", "An") are handled when sorting Local Music. */
+     val localIgnoreArticles = MutableStateFlow(LocalIgnoreArticles.THE)
+     /** Top-level app mode: ONLINE_AND_LOCAL (default) or LOCAL_ONLY. */
+-    val appMode = MutableStateFlow(AppMode.ONLINE_AND_LOCAL)
++    val appMode = MutableStateFlow(if (BuildConfig.LOCAL_ONLY) AppMode.LOCAL_ONLY else AppMode.ONLINE_AND_LOCAL)
+     /** Skip folders containing a `.nomedia` marker during direct/SAF scans (true on fresh installs, preserved for upgrades). */
+     val localMusicRespectNomedia = MutableStateFlow(false)
+     /** `LocalFolderTab.name` entries hidden by the user in Local Music (never hides all categories). */
+@@ -1606,9 +1606,13 @@ object AppSettings {
+         localIgnoreArticles.value = prefs.getString(KEY_LOCAL_IGNORE_ARTICLES, null)
+             ?.let { saved -> LocalIgnoreArticles.entries.firstOrNull { it.name == saved } }
+             ?: LocalIgnoreArticles.THE
+-        appMode.value = prefs.getString(KEY_APP_MODE, null)
+-            ?.let { saved -> AppMode.entries.firstOrNull { it.name == saved } }
+-            ?: AppMode.ONLINE_AND_LOCAL
++        appMode.value = if (BuildConfig.LOCAL_ONLY) {
++            AppMode.LOCAL_ONLY
++        } else {
++            prefs.getString(KEY_APP_MODE, null)
++                ?.let { saved -> AppMode.entries.firstOrNull { it.name == saved } }
++                ?: AppMode.ONLINE_AND_LOCAL
++        }
+         localMusicRespectNomedia.value = prefs.getBoolean(KEY_LOCAL_MUSIC_RESPECT_NOMEDIA, false)
+         localHubHiddenCategories.value = prefs.getStringSet(KEY_LOCAL_HUB_HIDDEN_CATEGORIES, emptySet())
+             ?.filter { it.isNotBlank() }?.toSet().orEmpty()
+@@ -2968,7 +2972,9 @@ object AppSettings {
+         }
+     }
+ 
+-    fun setAppMode(value: AppMode) {
++    fun setAppMode(requested: AppMode) {
++        // The local-only build never turns YouTube Music back on.
++        val value = if (BuildConfig.LOCAL_ONLY) AppMode.LOCAL_ONLY else requested
+         appMode.value = value
+         if (this::prefs.isInitialized) {
+             prefs.edit().putString(KEY_APP_MODE, value.name).apply()
+diff --git a/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt b/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
+index 628d5a5..c6a9cae 100644
+--- a/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
++++ b/app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
+@@ -291,6 +291,7 @@ class PlaybackService : MediaLibraryService() {
+     private var configuredBitPerfectMode = BitPerfectMode.OFF
+     private val outputCoordinator: OutputCoordinator by lazy { OutputCoordinator(scope, outputHost) }
+     private val audioErrorRecovery = AudioErrorRecovery(SystemClock::elapsedRealtime)
++    private var lastFreshRebuildAtMs = -FRESH_REBUILD_COOLDOWN_MS
+ 
+     /** Counts output changes asked for. */
+     private var outputRevision = 0
+@@ -380,7 +381,14 @@ class PlaybackService : MediaLibraryService() {
+     private fun recoverFromOutputError(failed: ExoPlayer) {
+         val step = audioErrorRecovery.next()
+         TrackLog.w("BitChord", "audio output error ${failed.playerError?.errorCodeName}; recovery step $step")
+-        if (step == AudioErrorRecovery.Step.STOP) return
++        if (step == AudioErrorRecovery.Step.STOP) {
++            // Bluetooth AudioTracks can wedge for good; fresh players clear that the way an app restart would.
++            val now = SystemClock.elapsedRealtime()
++            if (now - lastFreshRebuildAtMs < FRESH_REBUILD_COOLDOWN_MS) return
++            lastFreshRebuildAtMs = now
++            requestOutputReconfiguration(rebuild = true)
++            return
++        }
+         val failedOn = outputRevision
+         scope.launch {
+             delay(RECOVERY_DELAY_MS)
+@@ -2500,6 +2508,7 @@ class PlaybackService : MediaLibraryService() {
+          * before the same track is asked for again.
+          */
+         const val RECOVERY_DELAY_MS = 350L
++        const val FRESH_REBUILD_COOLDOWN_MS = 30_000L
+ 
+         /** The longest a rebuild waits for Android to list a released DAC again. */
+         const val HANDBACK_WAIT_MS = UsbHandback.LIMIT_MS + 500L
+diff --git a/app/src/main/java/com/music/bitchord/playback/output/OutputRouter.kt b/app/src/main/java/com/music/bitchord/playback/output/OutputRouter.kt
+index 5621ade..39a688f 100644
+--- a/app/src/main/java/com/music/bitchord/playback/output/OutputRouter.kt
++++ b/app/src/main/java/com/music/bitchord/playback/output/OutputRouter.kt
+@@ -260,10 +260,26 @@ internal class OutputRouter(
+         )
+     }
+ 
+-    /** The negotiated A2DP bit depth, only when Android actually reported it. */
++    private var latchedBluetoothDevice: String? = null
++    private var latchedBluetoothDepth: Int? = null
++
++    /**
++     * The highest A2DP bit depth Android reported for the connected headset.
++     * Latched per device: adaptive LDAC and brief unreported moments used to
++     * flip float output mid-song, rebuilding the players each time and, on
++     * some phones, leaving playback silent until the app was restarted.
++     */
++    @Synchronized
+     private fun bluetoothCodecBitDepth(routeKind: AudioRouting.Kind): Int? {
+         if (routeKind != AudioRouting.Kind.BLUETOOTH) return null
+         val telemetry = bluetooth.telemetry.value
+-        return telemetry.bitDepth.takeIf { telemetry.isConnected && telemetry.isAuthoritative }
++        val device = telemetry.deviceName
++        if (telemetry.isConnected && device != null && device != latchedBluetoothDevice) {
++            latchedBluetoothDevice = device
++            latchedBluetoothDepth = null
++        }
++        val reported = telemetry.bitDepth.takeIf { telemetry.isConnected && telemetry.isAuthoritative }
++        if (reported != null) latchedBluetoothDepth = maxOf(latchedBluetoothDepth ?: 0, reported)
++        return latchedBluetoothDepth
+     }
+ }
+diff --git a/signing/rechord-local.keystore b/signing/rechord-local.keystore
+new file mode 100644
+index 0000000000000000000000000000000000000000..04cba0365206d329c89eaec9d973206d530cb0b9
+GIT binary patch
+literal 2666
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/tv/build.gradle.kts b/tv/build.gradle.kts
+index aa7a4d1..4e7b9ff 100644
+--- a/tv/build.gradle.kts
++++ b/tv/build.gradle.kts
+@@ -76,6 +76,7 @@ android {
+         // the updater installs the TV app here, never the phone app. See
+         // AppUpdateChecker.apkAssetUrl.
+         buildConfigField("String", "UPDATE_APK_PREFIX", "\"ReChordTV-\"")
++        buildConfigField("boolean", "LOCAL_ONLY", "false")
+         // Set by the Preview CI to the run number so a tester can tell builds
+         // apart; empty for every other build. Not part of versionName.
+         buildConfigField("String", "BUILD_NUMBER", "\"${providers.gradleProperty("bitchord.buildNumber").orNull.orEmpty().filter { it.isDigit() }}\"")
